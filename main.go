@@ -2,7 +2,7 @@ package main
 
 import (
 	"fmt"
-	"io/ioutil"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,20 +11,28 @@ import (
 )
 
 // docker run image program and params
-// go run main.go run     <cmd> <params>
+// go run main.go run <cmd> <params>
 func main() {
+	if len(os.Args) < 2 {
+		log.Fatal("usage: go run main.go run <cmd> <params>")
+	}
+
 	switch os.Args[1] {
 	case "run":
 		run()
 	case "child":
 		child()
 	default:
-		panic("Bad Command")
+		log.Fatalf("bad command: %q", os.Args[1])
 	}
 }
 
 func run() {
-	fmt.Printf("Running %v as %d \n", os.Args[2:], os.Getpid())
+	if len(os.Args) < 3 {
+		log.Fatal("usage: go run main.go run <cmd> <params>")
+	}
+
+	fmt.Printf("Running %v as %d\n", os.Args[2:], os.Getpid())
 
 	cmd := exec.Command("/proc/self/exe", append([]string{"child"}, os.Args[2:]...)...)
 	cmd.Stdin = os.Stdin
@@ -34,43 +42,74 @@ func run() {
 		Cloneflags:   syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID | syscall.CLONE_NEWNS,
 		Unshareflags: syscall.CLONE_NEWNS,
 	}
-	cmd.Run()
 
+	if err := cmd.Run(); err != nil {
+		log.Fatalf("run failed: %v", err)
+	}
 }
 
 func child() {
-	fmt.Printf("Running %v as %d \n", os.Args[2:], os.Getpid())
+	if len(os.Args) < 3 {
+		log.Fatal("usage: go run main.go child <cmd> <params>")
+	}
 
-	cg()
-	syscall.Sethostname([]byte("container"))
-	syscall.Chroot("/vagrant/ubuntu-fs")
-	syscall.Chdir("/")
-	syscall.Mount("proc", "proc", "proc", 0, "")
+	fmt.Printf("Running %v as %d\n", os.Args[2:], os.Getpid())
+
+	if err := cg(); err != nil {
+		log.Fatalf("cgroup setup failed: %v", err)
+	}
+
+	if err := syscall.Sethostname([]byte("container")); err != nil {
+		log.Fatalf("sethostname failed: %v", err)
+	}
+
+	rootfs := os.Getenv("ROOTFS")
+	if rootfs != "" {
+		if err := syscall.Chroot(rootfs); err != nil {
+			log.Fatalf("chroot(%q) failed: %v", rootfs, err)
+		}
+		if err := syscall.Chdir("/"); err != nil {
+			log.Fatalf("chdir failed: %v", err)
+		}
+	}
+
+	if err := syscall.Mount("proc", "proc", "proc", 0, ""); err != nil {
+		log.Fatalf("mount proc failed: %v", err)
+	}
+	defer func() {
+		if err := syscall.Unmount("/proc", 0); err != nil {
+			log.Printf("warning: failed to unmount /proc: %v", err)
+		}
+	}()
+
 	cmd := exec.Command(os.Args[2], os.Args[3:]...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
-	cmd.Run()
-	syscall.Unmount("/proc", 0)
-
+	if err := cmd.Run(); err != nil {
+		log.Fatalf("child command failed: %v", err)
+	}
 }
 
-func cg() {
+func cg() error {
 	cgroups := "/sys/fs/cgroup/"
 	pids := filepath.Join(cgroups, "pids")
-	err := os.Mkdir(filepath.Join(pids, "mydocker"), 0755)
-	if err != nil && !os.IsExist(err) {
-		panic(err)
-	}
-	must(ioutil.WriteFile(filepath.Join(pids, "mydocker/pids.max"), []byte("10"), 0700))
-	// Remove the new cgroup in place after the container process exits
-	must(ioutil.WriteFile(filepath.Join(pids, "mydocker/cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0700))
-	must(ioutil.WriteFile(filepath.Join(pids, "mydocker/notify_on_release"), []byte("1"), 0700))
-}
+	group := filepath.Join(pids, "mydocker")
 
-func must(err error) {
-	if err != nil {
-		panic(err)
+	if err := os.Mkdir(group, 0755); err != nil && !os.IsExist(err) {
+		return err
 	}
+
+	if err := os.WriteFile(filepath.Join(group, "pids.max"), []byte("10"), 0700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(group, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(group, "notify_on_release"), []byte("1"), 0700); err != nil {
+		return err
+	}
+
+	return nil
 }
